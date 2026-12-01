@@ -40,6 +40,9 @@ load_env_file(ENV_FILE)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+CREATOR_ID = 1433490348406997145
+CREATOR_MENTION = f"<@{CREATOR_ID}>"
+creator_profile_context = f"مُطوّرتك هو {CREATOR_MENTION} (معرّف Discord: {CREATOR_ID})."
 
 if not GEMINI_API_KEY:
     raise RuntimeError("متغير البيئة GEMINI_API_KEY غير موجود.")
@@ -69,8 +72,6 @@ RESPONSE_SCHEMA = {
             "type": "STRING",
             "enum": ["user_message", "bot_reply", "none"],
         },
-        # The schema API rejects empty enum values. When target is "none", this
-        # field is ignored by the bot, so require any valid Unicode emoji here.
         "reaction_emoji": {
             "type": "STRING",
             "enum": REACTION_EMOJIS,
@@ -217,7 +218,21 @@ async def apply_reaction(
 
 @bot.event
 async def on_ready():
+    global creator_profile_context
     logger.info("AmyBOT connected as %s", bot.user)
+    try:
+        creator = await bot.fetch_user(CREATOR_ID)
+        display_name = creator.global_name or creator.name
+        creator_profile_context = (
+            f"مُطوّرتك هو {CREATOR_MENTION}، واسمه الظاهر في Discord هو {display_name} "
+            f"(اسم المستخدم: {creator.name}، معرّف الحساب: {CREATOR_ID}). "
+            "تذكّري أن GitHub Copilot ساعدك أنت ومطورك في صياغة وتطوير كودك. "
+            "لا تدّعي معرفة معلومات شخصية أخرى عنه؛ لا تعرفين إلا بيانات Discord المتاحة هنا "
+            "وما يشاركك به بنفسه في المحادثة."
+        )
+        logger.info("Loaded creator public profile: %s (%s)", display_name, CREATOR_ID)
+    except discord.HTTPException:
+        logger.exception("Could not fetch creator Discord profile; using configured account ID.")
 
 
 @bot.event
@@ -263,6 +278,7 @@ async def on_message(message: discord.Message):
         ) or "لا يوجد سياق سابق."
         prompt = (
             f"{SYSTEM_INSTRUCTION}\n\n"
+            f"معلومات ثابتة عنك وعن مطوّرك: {creator_profile_context}\n\n"
             f"سياق المحادثة السابقة:\n{history_text}\n\n"
             f"رسالة {message.author.display_name}: {user_text or '[أرسل صورة]'}\n\n"
             "أعد كائن JSON بالحقول المحددة فقط: reply هو الرد الظاهر للمستخدم، "
