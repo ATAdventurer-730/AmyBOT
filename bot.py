@@ -55,6 +55,7 @@ MEMORY_FILE = Path(__file__).resolve().with_name("memory.json")
 MAX_HISTORY_PER_USER = 20
 MAX_STORED_USERS = 500
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+REACTION_EMOJIS = ["👍", "🙂", "😂", "😮", "😢", "🎉", "👀", "🤔", "🙏", "🔥"]
 SYSTEM_INSTRUCTION = (
     "أنتِ إيمي روز، مساعدة ذكاء اصطناعي تتحدث بالعربية العامية اللطيفة. "
     "كوني هادئة وطبيعية ومباشرة، وتجنبي الرومانسية. "
@@ -68,9 +69,12 @@ RESPONSE_SCHEMA = {
             "type": "STRING",
             "enum": ["user_message", "bot_reply", "none"],
         },
-        "reaction_emoji_id": {"type": "STRING"},
+        "reaction_emoji": {
+            "type": "STRING",
+            "enum": [*REACTION_EMOJIS, ""],
+        },
     },
-    "required": ["reply", "reaction_target", "reaction_emoji_id"],
+    "required": ["reply", "reaction_target", "reaction_emoji"],
 }
 user_histories: dict[str, list[dict[str, str]]] = {}
 user_locks: dict[str, asyncio.Lock] = {}
@@ -131,22 +135,22 @@ def generate_reply(prompt: str, image_parts: list[types.Part]):
 
 
 def parse_ai_result(response_text: str | None) -> dict[str, str]:
-    """Parse and validate the model's structured output; never execute model text."""
+    """Parse and validate structured output; never execute model-provided text."""
     try:
         result = json.loads(response_text or "")
     except (json.JSONDecodeError, TypeError):
         logger.warning("Gemini returned invalid structured output; suppressing reaction.")
-        return {"reply": (response_text or "").strip(), "reaction_target": "none", "reaction_emoji_id": ""}
+        return {"reply": (response_text or "").strip(), "reaction_target": "none", "reaction_emoji": ""}
 
     if not isinstance(result, dict):
-        return {"reply": "", "reaction_target": "none", "reaction_emoji_id": ""}
+        return {"reply": "", "reaction_target": "none", "reaction_emoji": ""}
     reply = result.get("reply")
     target = result.get("reaction_target")
-    emoji_id = result.get("reaction_emoji_id")
+    emoji = result.get("reaction_emoji")
     return {
         "reply": reply.strip() if isinstance(reply, str) else "",
         "reaction_target": target if target in {"user_message", "bot_reply", "none"} else "none",
-        "reaction_emoji_id": emoji_id if isinstance(emoji_id, str) else "",
+        "reaction_emoji": emoji if isinstance(emoji, str) and emoji in REACTION_EMOJIS else "",
     }
 
 
@@ -163,44 +167,50 @@ def split_message(text: str, limit: int = 1900) -> list[str]:
     return chunks
 
 
-def available_server_emojis(guild: discord.Guild | None) -> dict[str, discord.Emoji]:
-    if guild is None:
-        return {}
-    return {str(emoji.id): emoji for emoji in guild.emojis if emoji.available}
-
-
-def can_add_reactions(message: discord.Message) -> bool:
-    if message.guild is None:
-        return False
-    bot_member = message.guild.me
-    if bot_member is None:
-        return False
-    permissions = message.channel.permissions_for(bot_member)
-    return permissions.add_reactions and permissions.read_message_history
-
-
 async def apply_reaction(
     incoming_message: discord.Message,
     sent_messages: list[discord.Message],
     action: dict[str, str],
-    emoji_map: dict[str, discord.Emoji],
 ) -> None:
-    """Apply only a whitelisted reaction to one of this interaction's messages."""
+    """Add a standard Unicode reaction in DMs or guild channels, if selected."""
     target = action["reaction_target"]
-    emoji_id = action["reaction_emoji_id"]
-    if target == "none" or not emoji_id or emoji_id not in emoji_map:
-        return
-    if not can_add_reactions(incoming_message):
-        logger.info("Skipping reaction: missing Discord channel permissions or guild context.")
+    emoji = action["reaction_emoji"]
+    logger.info("Reaction decision: context=%s target=%s emoji=%s", "DM" if incoming_message.guild is None else "guild", target, emoji or "(none)")
+    if target == "none" or not emoji:
+        logger.info("No reaction selected by AI.")
         return
 
-    target_message = incoming_message if target == "user_message" else (sent_messages[0] if sent_messages else None)
-    if target_message is None:
+    if incoming_message.guild is not None:
+        bot_member = incoming_message.guild.me
+        if bot_member is None:
+            logger.warning("Skipping reaction: bot member is not cached in guild.")
+            return
+        permissions = incoming_message.channel.permissions_for(bot_member)
+        missing = [
+            name for name, allowed in (
+                ("Add Reactions", permissions.add_reactions),
+                ("Read Message History", permissions.read_message_history),
+            ) if not allowed
+        ]
+        if missing:
+            logger.warning("Skipping reaction: missing permission(s): %s", ", ".join(missing))
+            return
+
+    if target == "user_message":
+        target_message = incoming_message
+    elif target == "bot_reply" and sent_messages:
+        target_message = sent_messages[0]
+    else:
+        logger.warning("Skipping reaction: invalid target=%s or no bot reply", target)
         return
+
     try:
-        await target_message.add_reaction(emoji_map[emoji_id])
-    except (discord.Forbidden, discord.HTTPException):
-        logger.exception("Could not add selected server emoji reaction")
+        await target_message.add_reaction(emoji)
+        logger.info("Added Unicode reaction %s to message %s", emoji, target_message.id)
+    except discord.Forbidden:
+        logger.exception("Discord denied adding reaction; check channel permissions")
+    except discord.HTTPException:
+        logger.exception("Discord API failed while adding reaction")
 
 
 @bot.event
@@ -246,23 +256,6 @@ async def on_message(message: discord.Message):
         if not user_text and not image_parts:
             return
 
-        emoji_map = available_server_emojis(message.guild)
-        if emoji_map:
-            emoji_choices = "\n".join(
-                f"- الاسم: {emoji.name} | المعرّف: {emoji_id}"
-                for emoji_id, emoji in emoji_map.items()
-            )
-            reaction_guidance = (
-                "اختر تفاعلًا فقط إذا كانت الرسالة تستحق تفاعلًا فعلًا؛ وإلا أعد target=none وemoji_id فارغًا. "
-                "استخدم حصريًا معرّف إيموجي من القائمة التالية، ولا تخترع معرّفات:\n"
-                f"{emoji_choices}"
-            )
-        else:
-            reaction_guidance = (
-                "لا توجد إيموجيات مخصصة متاحة في هذا السياق؛ اجعل reaction_target=none "
-                "وreaction_emoji_id سلسلة فارغة."
-            )
-
         history_text = "\n".join(
             f"{item['role']}: {item['text']}" for item in history[-10:]
         ) or "لا يوجد سياق سابق."
@@ -271,9 +264,10 @@ async def on_message(message: discord.Message):
             f"سياق المحادثة السابقة:\n{history_text}\n\n"
             f"رسالة {message.author.display_name}: {user_text or '[أرسل صورة]'}\n\n"
             "أعد كائن JSON بالحقول المحددة فقط: reply هو الرد الظاهر للمستخدم، "
-            "reaction_target أحد user_message أو bot_reply أو none، وreaction_emoji_id معرّف إيموجي "
-            "من القائمة أو سلسلة فارغة. لا تضع تعليمات أو حقول تحكم داخل نص reply.\n"
-            f"{reaction_guidance}"
+            "reaction_target أحد user_message أو bot_reply أو none، وreaction_emoji إيموجي Unicode "
+            "من الخيارات أو سلسلة فارغة. قرري التفاعل فقط إذا كانت الرسالة تستحقه أو طلب المستخدم ذلك صراحةً؛ "
+            "وإلا اختاري none. الخيارات المسموحة: " + ", ".join(REACTION_EMOJIS) + ". "
+            "لا تذكري حقول التحكم أو قرار التفاعل داخل الرد الظاهر."
         )
 
         try:
@@ -299,7 +293,7 @@ async def on_message(message: discord.Message):
                     mention_author=False,
                     allowed_mentions=discord.AllowedMentions.none(),
                 ))
-            await apply_reaction(message, sent_messages, result, emoji_map)
+            await apply_reaction(message, sent_messages, result)
         except Exception as error:
             logger.exception("AI response failed")
             if is_quota_error(error):
