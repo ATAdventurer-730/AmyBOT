@@ -69,9 +69,11 @@ RESPONSE_SCHEMA = {
             "type": "STRING",
             "enum": ["user_message", "bot_reply", "none"],
         },
+        # The schema API rejects empty enum values. When target is "none", this
+        # field is ignored by the bot, so require any valid Unicode emoji here.
         "reaction_emoji": {
             "type": "STRING",
-            "enum": [*REACTION_EMOJIS, ""],
+            "enum": REACTION_EMOJIS,
         },
     },
     "required": ["reply", "reaction_target", "reaction_emoji"],
@@ -265,9 +267,10 @@ async def on_message(message: discord.Message):
             f"رسالة {message.author.display_name}: {user_text or '[أرسل صورة]'}\n\n"
             "أعد كائن JSON بالحقول المحددة فقط: reply هو الرد الظاهر للمستخدم، "
             "reaction_target أحد user_message أو bot_reply أو none، وreaction_emoji إيموجي Unicode "
-            "من الخيارات أو سلسلة فارغة. قرري التفاعل فقط إذا كانت الرسالة تستحقه أو طلب المستخدم ذلك صراحةً؛ "
+            "من الخيارات. قرري التفاعل فقط إذا كانت الرسالة تستحقه أو طلب المستخدم ذلك صراحةً؛ "
             "وإلا اختاري none. الخيارات المسموحة: " + ", ".join(REACTION_EMOJIS) + ". "
-            "لا تذكري حقول التحكم أو قرار التفاعل داخل الرد الظاهر."
+            "يجب أن يكون reaction_emoji واحدًا من الخيارات حتى عندما يكون reaction_target=none؛ "
+            "وسيتجاهل السكربت الإيموجي عند اختيار none. لا تذكري حقول التحكم أو قرار التفاعل داخل الرد الظاهر."
         )
 
         try:
