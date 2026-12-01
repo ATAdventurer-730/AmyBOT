@@ -12,6 +12,31 @@ from google.genai import types
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("amybot")
 
+ENV_FILE = Path(__file__).resolve().with_name(".env")
+
+
+def load_env_file(path: Path) -> None:
+    """Load simple KEY=VALUE entries into the process environment."""
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, separator, value = line.partition("=")
+            if not separator:
+                continue
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, value)
+    except FileNotFoundError:
+        logger.warning(".env file not found; using hosting environment variables.")
+    except OSError:
+        logger.exception("Could not read .env file")
+
+
+load_env_file(ENV_FILE)
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
@@ -23,7 +48,6 @@ if not DISCORD_BOT_TOKEN:
 
 ai = genai.Client(api_key=GEMINI_API_KEY)
 intents = discord.Intents.default()
-# Enable Message Content Intent in the Discord Developer Portal as well.
 intents.message_content = True
 bot = discord.Client(intents=intents)
 
@@ -49,7 +73,8 @@ def load_memory() -> dict[str, list[dict[str, str]]]:
         return {
             str(user_id): [
                 item for item in history[-MAX_HISTORY_PER_USER:]
-                if isinstance(item, dict) and isinstance(item.get("role"), str)
+                if isinstance(item, dict)
+                and isinstance(item.get("role"), str)
                 and isinstance(item.get("text"), str)
             ]
             for user_id, history in list(data.items())[-MAX_STORED_USERS:]
@@ -62,6 +87,7 @@ def load_memory() -> dict[str, list[dict[str, str]]]:
 
 async def save_memory() -> None:
     async with memory_lock:
+        temporary_path = None
         try:
             MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
@@ -72,10 +98,8 @@ async def save_memory() -> None:
             temporary_path.replace(MEMORY_FILE)
         except OSError:
             logger.exception("Could not save conversation memory")
-            try:
+            if temporary_path:
                 temporary_path.unlink(missing_ok=True)
-            except (OSError, UnboundLocalError):
-                pass
 
 
 def is_quota_error(error: Exception) -> bool:
@@ -170,7 +194,11 @@ async def on_message(message: discord.Message):
                     user_histories.pop(oldest_user, None)
             await save_memory()
             for part in split_message(reply):
-                await message.reply(part, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+                await message.reply(
+                    part,
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
         except Exception as error:
             logger.exception("AI response failed")
             if is_quota_error(error):
